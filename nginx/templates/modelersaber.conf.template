@@ -1,0 +1,158 @@
+upstream api_upstream {
+    server api:4000;
+    keepalive 16;
+}
+
+# ── Port 80: ACME challenge + permanent redirect to HTTPS ───
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${SITE_HOSTNAME};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ── Port 443: the site ──────────────────────────────────────
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ${SITE_HOSTNAME};
+
+    ssl_certificate     /etc/nginx/certs/live/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/live/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    # ── Security headers ────────────────────────────────────
+    include /etc/nginx/security-headers.conf;
+
+    # The API sets its own copies of these via helmet. Drop the upstream
+    # versions so each header appears exactly once, with this file's value —
+    # duplicated X-Frame-Options in particular can cause browsers to ignore
+    # both. helmet still protects the API if it is ever reached directly.
+    proxy_hide_header Content-Security-Policy;
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header Referrer-Policy;
+    proxy_hide_header Cross-Origin-Opener-Policy;
+    proxy_hide_header Cross-Origin-Resource-Policy;
+    proxy_hide_header X-DNS-Prefetch-Control;
+    proxy_hide_header X-Download-Options;
+    proxy_hide_header X-Permitted-Cross-Domain-Policies;
+    proxy_hide_header X-XSS-Protection;
+    proxy_hide_header Origin-Agent-Cluster;
+
+    limit_conn perip 24;
+
+    # ── Discord OAuth start/callback: strict rate limit ─────
+    location /api/auth/ {
+        limit_req zone=login burst=8 nodelay;
+        proxy_pass http://api_upstream;
+    }
+
+    # ── Asset bundle upload: large body, tight rate limit ───
+    location /api/upload {
+        limit_req zone=upload burst=3 nodelay;
+        client_max_body_size 300m;
+        client_body_buffer_size 1m;
+        # Stream to a temp file rather than buffering 300MB in RAM.
+        proxy_request_buffering on;
+        proxy_read_timeout    600s;
+        proxy_send_timeout    600s;
+        proxy_pass http://api_upstream;
+    }
+
+    # ── Local seeding tool: same body allowance as a real upload ──
+    # The API only mounts these routes when DEV_TOOLS_ENABLED is set, and
+    # refuses to start with that on unless the site is localhost; on a real
+    # deployment this location simply proxies to a 404.
+    location /api/dev/ {
+        limit_req zone=upload burst=3 nodelay;
+        client_max_body_size 300m;
+        client_body_buffer_size 1m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_pass http://api_upstream;
+    }
+
+    # ── Download authorization endpoint ─────────────────────
+    location /api/download/ {
+        limit_req zone=download burst=30 nodelay;
+        proxy_pass http://api_upstream;
+    }
+
+    # ── Everything else on the API ──────────────────────────
+    location /api/ {
+        limit_req zone=api burst=40 nodelay;
+        proxy_pass http://api_upstream;
+        proxy_read_timeout 60s;
+    }
+
+    # ── Internal: files released by the API via X-Accel ─────
+    # Not reachable directly from the internet; the API must
+    # emit X-Accel-Redirect: /_protected/<path> to serve one.
+    location /_protected/ {
+        internal;
+        alias /data/uploads/;
+        # Deliberately not the site header set: stored files are inert data and
+        # must never be treated as same-origin active content.
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+    }
+
+    # ── SPA static assets (content-hashed: cache hard) ──────
+    location /assets/ {
+        root /usr/share/nginx/html;
+        access_log off;
+        try_files $uri =404;
+        include /etc/nginx/security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # ── SPA shell ───────────────────────────────────────────
+    location / {
+        limit_req zone=general burst=60 nodelay;
+        root /usr/share/nginx/html;
+        try_files $uri $uri/ /index.html;
+
+        location = /index.html {
+            root /usr/share/nginx/html;
+            include /etc/nginx/security-headers.conf;
+            add_header Cache-Control "no-store, must-revalidate" always;
+        }
+    }
+
+    # Block dotfile probing.
+    location ~ /\. {
+        deny all;
+        access_log off;
+        log_not_found off;
+    }
+}
+
+# ── Reject requests for any other hostname / raw IP ─────────
+server {
+    listen 443 ssl default_server;
+    listen 80 default_server;
+    server_name _;
+    ssl_certificate     /etc/nginx/certs/live/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/live/privkey.pem;
+    return 444;
+}

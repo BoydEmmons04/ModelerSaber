@@ -1,0 +1,113 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+
+  clamav:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    volumes:
+      - clamdb:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping 1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 240s
+    networks: [internal]
+
+  api:
+    build:
+      context: ./server
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      clamav:
+        condition: service_started
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "4000"
+      SITE_URL: ${SITE_URL}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      SESSION_SECRET: ${SESSION_SECRET}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET}
+      DISCORD_REDIRECT_URI: ${DISCORD_REDIRECT_URI}
+      BOOTSTRAP_OWNER_DISCORD_ID: ${BOOTSTRAP_OWNER_DISCORD_ID}
+      UPLOAD_DIR: /data/uploads
+      MAX_BUNDLE_BYTES: ${MAX_BUNDLE_BYTES:-262144000}
+      MAX_COVER_BYTES: ${MAX_COVER_BYTES:-33554432}
+      COVER_DIMENSION: ${COVER_DIMENSION:-512}
+      COVER_FIT: ${COVER_FIT:-cover}
+      COVER_MAX_STORED_BYTES: ${COVER_MAX_STORED_BYTES:-512000}
+      COVER_MAX_STORED_BYTES_ANIMATED: ${COVER_MAX_STORED_BYTES_ANIMATED:-4194304}
+      COVER_MAX_FRAMES: ${COVER_MAX_FRAMES:-150}
+      CLAMAV_ENABLED: ${CLAMAV_ENABLED:-true}
+      CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+      DEV_TOOLS_ENABLED: ${DEV_TOOLS_ENABLED:-false}
+      X_ACCEL_ENABLED: "true"
+      TRUST_PROXY_HOPS: "1"
+    volumes:
+      - uploads:/data/uploads
+    # No host port published: only nginx may reach the API.
+    networks: [internal]
+    security_opt:
+      - no-new-privileges:true
+
+  nginx:
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_HOSTNAME: ${SITE_HOSTNAME}
+    volumes:
+      # Read-only: nginx only streams approved files via X-Accel-Redirect.
+      - uploads:/data/uploads:ro
+      - certs:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    networks: [internal]
+    security_opt:
+      - no-new-privileges:true
+
+  certbot:
+    image: certbot/certbot:latest
+    restart: unless-stopped
+    volumes:
+      - certs:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    entrypoint: >
+      sh -c "trap exit TERM;
+      while :; do certbot renew --webroot -w /var/www/certbot --quiet;
+      sleep 12h & wait $${!}; done"
+    networks: [internal]
+
+volumes:
+  pgdata:
+  clamdb:
+  uploads:
+  certs:
+  certbot-webroot:
+
+networks:
+  internal:
+    driver: bridge

@@ -1,0 +1,120 @@
+# ─────────────────────────────────────────────────────────────
+# DEVELOPMENT ONLY. Mounted over the production site template by
+# docker-compose.dev.yml.
+#
+# Identical to the production config except that `location /` proxies to the
+# Vite dev server instead of serving a built bundle, so the SPA hot-reloads at
+# https://localhost — the same origin the browser already holds session cookies
+# for. That is what makes login, uploads, and the admin panel keep working
+# while you edit, which a standalone dev server on another port cannot do.
+#
+# The API is unchanged: still the compiled production container.
+# ─────────────────────────────────────────────────────────────
+
+upstream api_upstream {
+    server api:4000;
+    keepalive 16;
+}
+
+upstream vite_upstream {
+    server web-dev:5173;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${SITE_HOSTNAME};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ${SITE_HOSTNAME};
+
+    ssl_certificate     /etc/nginx/certs/live/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/live/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    include /etc/nginx/security-headers.conf;
+
+    proxy_hide_header Content-Security-Policy;
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header Referrer-Policy;
+    proxy_hide_header Cross-Origin-Opener-Policy;
+    proxy_hide_header Cross-Origin-Resource-Policy;
+    proxy_hide_header X-DNS-Prefetch-Control;
+    proxy_hide_header X-Download-Options;
+    proxy_hide_header X-Permitted-Cross-Domain-Policies;
+    proxy_hide_header X-XSS-Protection;
+    proxy_hide_header Origin-Agent-Cluster;
+
+    # ── API: unchanged from production ──────────────────────
+    location /api/upload {
+        client_max_body_size 300m;
+        client_body_buffer_size 1m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_pass http://api_upstream;
+    }
+
+    # Local seeding tool: same body allowance as a real upload.
+    location /api/dev/ {
+        client_max_body_size 300m;
+        client_body_buffer_size 1m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_pass http://api_upstream;
+    }
+
+    location /api/ {
+        proxy_pass http://api_upstream;
+        proxy_read_timeout 60s;
+    }
+
+    location /_protected/ {
+        internal;
+        alias /data/uploads/;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+    }
+
+    # ── Everything else: the Vite dev server ────────────────
+    # The Upgrade/Connection pair is what lets Vite's HMR websocket through;
+    # without it edits would require a manual refresh.
+    location / {
+        proxy_pass http://vite_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host       $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # A rebuild of a large dependency graph can stall the first response.
+        proxy_read_timeout 120s;
+        proxy_buffering off;
+        include /etc/nginx/security-headers.conf;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+    listen 80 default_server;
+    server_name _;
+    ssl_certificate     /etc/nginx/certs/live/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/live/privkey.pem;
+    return 444;
+}

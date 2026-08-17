@@ -1,0 +1,49 @@
+# ─────────────────────────────────────────────────────────────
+# Frontend hot-reload overlay. Applied on top of docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+#
+# or just run scripts/dev.ps1 (Windows) / scripts/dev.sh.
+#
+# What changes: nginx serves the SPA from a live Vite dev server instead of the
+# bundle baked into its image, so edits under web/src appear instantly at
+# https://localhost. Because it is the same origin as production, session
+# cookies, CSRF, login, uploads, and the admin panel all keep working.
+#
+# What does not change: the API, database, and scanner run exactly as in
+# production. This overlay does not hot-reload the API.
+# ─────────────────────────────────────────────────────────────
+services:
+  web-dev:
+    image: node:22-alpine
+    working_dir: /app
+    # node_modules lives in a named volume so the container keeps its own
+    # Linux-native binaries (esbuild, rollup) instead of inheriting the
+    # Windows builds from the host bind mount.
+    volumes:
+      - ./web:/app
+      - web_dev_node_modules:/app/node_modules
+    environment:
+      # Bind mounts from Windows and macOS do not deliver inotify events into
+      # Linux containers, so the watcher has to poll to notice your edits.
+      VITE_DEV_POLL: "1"
+      # HMR is reached through nginx on 443, not Vite's own port.
+      VITE_DEV_BEHIND_PROXY: "1"
+    command: sh -c "npm install --no-audit --no-fund && exec npx vite --host 0.0.0.0 --port 5173"
+    restart: unless-stopped
+    networks: [internal]
+
+  nginx:
+    depends_on:
+      - api
+      - web-dev
+    volumes:
+      - uploads:/data/uploads:ro
+      - certs:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+      - ./nginx/dev/modelersaber.conf.template:/etc/nginx/templates/modelersaber.conf.template:ro
+      - ./nginx/dev/security-headers.conf:/etc/nginx/security-headers.conf:ro
+      - ./nginx/dev/00-websocket-map.conf:/etc/nginx/conf.d/00-websocket-map.conf:ro
+
+volumes:
+  web_dev_node_modules:

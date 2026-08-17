@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.*
+!.env.example
+data/
+uploads/
+certs/
+test-assets/
+*.tsbuildinfo
+.DS_Store
+modelsaber-import/
